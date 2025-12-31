@@ -53,6 +53,8 @@ export default function VideoEditor() {
     const [aspectRatio, setAspectRatio] = useState<'original' | '9:16' | '16:9'>('original');
     const [overlayImageFile, setOverlayImageFile] = useState<File | null>(null);
     const [overlayMode, setOverlayMode] = useState<'blur' | 'image'>('image'); // Default: Image
+    const [introFile, setIntroFile] = useState<File | null>(null);
+    const [outroFile, setOutroFile] = useState<File | null>(null);
 
     const [logs, setLogs] = useState<string[]>([]);
     const ffmpegRef = useRef<FFmpeg | null>(null);
@@ -246,7 +248,8 @@ export default function VideoEditor() {
                 aMain = '[a_trimmed]';
             }
 
-            if (clips.length > 0) {
+            // Always use the multi-clip pipeline to support Intro/Outro defaults
+            if (true || clips.length > 0) {
                 // Low-memory multi-clip insertion pipeline (prevents frequent ffmpeg.wasm OOM):
                 // 1) Normalize all clips to common format
                 // 2) Render only required main segments
@@ -269,6 +272,97 @@ export default function VideoEditor() {
 
                 // Prepare clip files + normalization
                 setMessage('Writing clip files...');
+
+                // --- INTRO & OUTRO LOGIC ---
+                // 1. Resolve Intro File
+                let finalIntroFile = introFile;
+                if (!finalIntroFile) {
+                    try {
+                        const res = await fetch('/intro.mp4');
+                        if (res.ok) {
+                            const blob = await res.blob();
+                            finalIntroFile = new File([blob], 'intro.mp4', { type: 'video/mp4' });
+                        }
+                    } catch (e) {
+                        console.warn('Could not fetch default intro.mp4', e);
+                    }
+                }
+
+                // 2. Resolve Outro File
+                let finalOutroFile = outroFile;
+                if (!finalOutroFile) {
+                    try {
+                        const res = await fetch('/Outro.mp4');
+                        if (res.ok) {
+                            const blob = await res.blob();
+                            finalOutroFile = new File([blob], 'Outro.mp4', { type: 'video/mp4' });
+                        }
+                    } catch (e) {
+                        console.warn('Could not fetch default Outro.mp4', e);
+                    }
+                }
+
+                // 3. Resolve Default Watermark
+                let finalOverlayImageFile = overlayImageFile;
+                if (!finalOverlayImageFile && overlayMode === 'image') {
+                    try {
+                        const res = await fetch('/bankai-developer-watermark.png');
+                        if (res.ok) {
+                            const blob = await res.blob();
+                            finalOverlayImageFile = new File([blob], 'bankai-developer-watermark.png', { type: 'image/png' });
+                        }
+                    } catch (e) {
+                        console.warn('Could not fetch default watermark', e);
+                    }
+                }
+
+                // Helper to normalize any clip (Intro, Outro, or Insert)
+                const normalizeClip = async (file: File, outName: string, label: string) => {
+                    await ffmpeg.writeFile(`temp_${outName}`, await fetchFile(file));
+                    const hasAudio = await hasAudioStream(`temp_${outName}`);
+
+                    if (hasAudio) {
+                        await execWithStage(label, [
+                            '-i', `temp_${outName}`,
+                            '-filter_complex', `[0:v]scale=${mainW}:${mainH},setsar=1,fps=${targetFps},format=yuv420p,setpts=PTS-STARTPTS[v];[0:a]asetpts=PTS-STARTPTS[a]`,
+                            '-map', '[v]', '-map', '[a]',
+                            '-threads', String(encodeThreads),
+                            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                            '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+                            '-r', String(targetFps),
+                            outName
+                        ]);
+                    } else {
+                        await execWithStage(`${label} (silence)`, [
+                            '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+                            '-i', `temp_${outName}`,
+                            '-filter_complex', `[1:v]scale=${mainW}:${mainH},setsar=1,fps=${targetFps},format=yuv420p,setpts=PTS-STARTPTS[v];[0:a]asetpts=PTS-STARTPTS[a]`,
+                            '-map', '[v]', '-map', '[a]',
+                            '-threads', String(encodeThreads),
+                            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                            '-c:a', 'aac', '-shortest',
+                            '-r', String(targetFps),
+                            outName
+                        ]);
+                    }
+                    await safeDeleteFile(`temp_${outName}`);
+                };
+
+                // Normalize Intro
+                let introNormFile = '';
+                if (finalIntroFile) {
+                    introNormFile = 'intro_norm.mp4';
+                    await normalizeClip(finalIntroFile, introNormFile, 'Normalize Intro');
+                }
+
+                // Normalize Outro
+                let outroNormFile = '';
+                if (finalOutroFile) {
+                    outroNormFile = 'outro_norm.mp4';
+                    await normalizeClip(finalOutroFile, outroNormFile, 'Normalize Outro');
+                }
+
+                // Normalize User Clips
                 for (let i = 0; i < clips.length; i++) {
                     await ffmpeg.writeFile(`clip_${i}.mp4`, await fetchFile(clips[i].file));
                 }
@@ -277,6 +371,15 @@ export default function VideoEditor() {
                 for (let i = 0; i < clips.length; i++) {
                     const inName = `clip_${i}.mp4`;
                     const outName = `clip_${i}_norm.mp4`;
+                    // Reuse logic? Or just keep existing loop for safety. 
+                    // Let's reuse the helper logic but inline for now to avoid refactoring too much.
+                    // Actually, let's just call the helper!
+                    // We need to construct a File object or just pass the name? 
+                    // The helper takes a File. We already wrote it to disk. 
+                    // Let's just adjust the helper to take a filename? No, let's just stick to the existing loop for user clips to minimize risk, 
+                    // OR refactor slightly.
+                    // To be safe and quick, I will keep the existing loop for user clips but use the same commands.
+
                     const clipHasAudio = await hasAudioStream(inName);
                     if (clipHasAudio) {
                         await execWithStage(`Normalize clip #${i + 1}`, [
@@ -303,7 +406,6 @@ export default function VideoEditor() {
                         ]);
                     }
                     clipNormFiles.push(outName);
-                    // Free memory early; the normalized file is what we keep.
                     await safeDeleteFile(inName);
                 }
 
@@ -366,6 +468,13 @@ export default function VideoEditor() {
                 let outCursor = 0;
                 let segCount = 0;
 
+                // Prepend Intro
+                if (introNormFile && finalIntroFile) {
+                    segmentFiles.push(introNormFile);
+                    const meta = await getMeta(finalIntroFile);
+                    outCursor += meta.duration;
+                }
+
                 for (const item of sortedItems) {
                     const itemStartOriginal = trimmedStart + item.time;
                     const safeStart = Math.max(cursor, itemStartOriginal);
@@ -401,6 +510,13 @@ export default function VideoEditor() {
                     outCursor += tailDur;
                 }
 
+                // Append Outro
+                if (outroNormFile && finalOutroFile) {
+                    segmentFiles.push(outroNormFile);
+                    const meta = await getMeta(finalOutroFile);
+                    outCursor += meta.duration;
+                }
+
                 const outputDuration = outCursor;
 
                 setMessage('Concatenating segments...');
@@ -432,16 +548,16 @@ export default function VideoEditor() {
 
                 const concatSource = 'concat_fix.mp4';
 
-                const needsOverlayImage = removeWatermark && overlayMode === 'image' && !!overlayImageFile;
+                const needsOverlayImage = removeWatermark && overlayMode === 'image' && !!finalOverlayImageFile;
                 const needsFinalPass = audioFile || volume !== 100 || removeWatermark || aspectRatio !== 'original' || needsOverlayImage;
 
                 if (!needsFinalPass) {
                     setMessage('Finalizing output (copy)...');
                     await execWithStage('Finalize (copy)', ['-i', concatSource, '-c', 'copy', 'output.mp4']);
                 } else {
-                    if (needsOverlayImage && overlayImageFile) {
+                    if (needsOverlayImage && finalOverlayImageFile) {
                         setMessage('Preparing Image Overlay...');
-                        await ffmpeg.writeFile('overlay.png', await fetchFile(overlayImageFile));
+                        await ffmpeg.writeFile('overlay.png', await fetchFile(finalOverlayImageFile));
                     }
 
                     // Background audio ducking expression for multiple clip intervals
@@ -606,7 +722,7 @@ export default function VideoEditor() {
                     if (overlayMode === 'image') {
                         if (overlayImageFile) {
                             setMessage('Preparing Image Overlay (Standalone)...');
-                            await ffmpeg.writeFile('overlay.png', await fetchFile(overlayImageFile));
+                            await ffmpeg.writeFile('overlay.png', await fetchFile(overlayImageFile!));
 
                             // Determine input index for image
                             // Inputs: input.mp4 (0). 
@@ -709,6 +825,31 @@ export default function VideoEditor() {
             ) : (
                 <div className="space-y-6">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        {/* 0. Intro & Outro (Optional) */}
+                        <div className="bg-gray-800 p-4 rounded-lg md:col-span-2 border border-gray-700">
+                            <h2 className="text-xl font-semibold mb-4 text-yellow-400">0. Intro & Outro <span className="text-sm text-gray-500">(Optional)</span></h2>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                <div>
+                                    <label className="block text-sm text-gray-400 mb-2">Intro Video (Default: intro.mp4)</label>
+                                    <input
+                                        type="file"
+                                        accept="video/*"
+                                        onChange={(e) => setIntroFile(e.target.files?.item(0) || null)}
+                                        className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-600 file:text-white hover:file:bg-yellow-700"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-sm text-gray-400 mb-2">Outro Video (Default: Outro.mp4)</label>
+                                    <input
+                                        type="file"
+                                        accept="video/*"
+                                        onChange={(e) => setOutroFile(e.target.files?.item(0) || null)}
+                                        className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-600 file:text-white hover:file:bg-yellow-700"
+                                    />
+                                </div>
+                            </div>
+                        </div>
+
                         <div className="bg-gray-800 p-4 rounded-lg">
                             <h2 className="text-xl font-semibold mb-4">1. Main Video</h2>
                             <input
@@ -821,7 +962,7 @@ export default function VideoEditor() {
 
                             {overlayMode === 'image' && (
                                 <div className="mb-4">
-                                    <label className="block text-xs text-gray-400 mb-1">Select Image</label>
+                                    <label className="block text-xs text-gray-400 mb-1">Select Image (Default: bankai-developer-watermark.png)</label>
                                     <input
                                         type="file"
                                         accept="image/*"
