@@ -63,7 +63,8 @@ export default function VideoEditor() {
         const baseST = '/ffmpeg/core';
         const baseMT = '/ffmpeg/core-mt';
 
-        const canUseMT = typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
+        // Force Single-Threaded mode to prevent OOM/Aborted errors
+        const canUseMT = false; // typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
         if (!ffmpegRef.current) {
             ffmpegRef.current = new FFmpeg();
         }
@@ -191,6 +192,16 @@ export default function VideoEditor() {
                 // Keep the last active stage id so progress maps correctly
             }
         };
+        const safeDeleteFile = async (name: string) => {
+            try {
+                // @ffmpeg/ffmpeg exposes deleteFile in recent versions.
+                // If this workspace has an older build, this will no-op via the catch.
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                await (ffmpeg as any).deleteFile(name);
+            } catch {
+                // ignore
+            }
+        };
 
         const hasAudioStream = async (fileName: string): Promise<boolean> => {
             const prevStage = activeStageIdRef.current;
@@ -292,6 +303,8 @@ export default function VideoEditor() {
                         ]);
                     }
                     clipNormFiles.push(outName);
+                    // Free memory early; the normalized file is what we keep.
+                    await safeDeleteFile(inName);
                 }
 
 
@@ -409,6 +422,14 @@ export default function VideoEditor() {
                     'concat_fix.mp4'
                 ]);
 
+                // Free large intermediate files before the final encode pass.
+                // This avoids ffmpeg.wasm "Aborted()" (OOM/worker crash) especially on longer videos.
+                await safeDeleteFile('concat.mp4');
+                await safeDeleteFile('concat.txt');
+                for (const f of segmentFiles) {
+                    await safeDeleteFile(f);
+                }
+
                 const concatSource = 'concat_fix.mp4';
 
                 const needsOverlayImage = removeWatermark && overlayMode === 'image' && !!overlayImageFile;
@@ -420,7 +441,7 @@ export default function VideoEditor() {
                 } else {
                     if (needsOverlayImage && overlayImageFile) {
                         setMessage('Preparing Image Overlay...');
-                        await ffmpeg.writeFile('overlay_img', await fetchFile(overlayImageFile));
+                        await ffmpeg.writeFile('overlay.png', await fetchFile(overlayImageFile));
                     }
 
                     // Background audio ducking expression for multiple clip intervals
@@ -433,6 +454,9 @@ export default function VideoEditor() {
                     // Build final pass filter graph on a SINGLE video input to keep memory low.
                     const finalFilters: string[] = [];
                     let vOut = '[outv]';
+
+                    // Reset timestamps to avoid negative/overflow PTS from concat/remux.
+                    finalFilters.push('[0:v]setpts=PTS-STARTPTS[v0]');
 
                     // Video branch
                     if (removeWatermark && mainW > 0 && mainH > 0) {
@@ -464,15 +488,19 @@ export default function VideoEditor() {
 
                         if (overlayMode === 'image' && needsOverlayImage) {
                             const imageInputIndex = audioFile ? 2 : 1;
-                            finalFilters.push(`[${imageInputIndex}:v]scale=${w}:${h}[img_scaled]`);
-                            finalFilters.push(`[0:v][img_scaled]overlay=x=${x}:y=${y}[v_wm]`);
+                            // Use -loop 1 on input (standard for images), scale, and reset PTS.
+                            finalFilters.push(
+                                `[${imageInputIndex}:v]scale=${w}:${h},setsar=1,setpts=PTS-STARTPTS[img_scaled]`
+                            );
+                            // shortest=1 ensures we stop when the main video ends
+                            finalFilters.push(`[v0][img_scaled]overlay=x=${x}:y=${y}:shortest=1[v_wm]`);
                         } else if (overlayMode === 'blur') {
-                            finalFilters.push(`[0:v]delogo=x=${x}:y=${y}:w=${w}:h=${h}[v_wm]`);
+                            finalFilters.push(`[v0]delogo=x=${x}:y=${y}:w=${w}:h=${h}[v_wm]`);
                         } else {
-                            finalFilters.push(`[0:v]null[v_wm]`);
+                            finalFilters.push(`[v0]null[v_wm]`);
                         }
                     } else {
-                        finalFilters.push(`[0:v]null[v_wm]`);
+                        finalFilters.push(`[v0]null[v_wm]`);
                     }
 
                     // Aspect Ratio Logic
@@ -500,18 +528,18 @@ export default function VideoEditor() {
                     // Audio branch
                     if (audioFile) {
                         finalFilters.push(
-                            `[0:a]volume=${volume / 100}[main_a]`,
+                            `[0:a]asetpts=PTS-STARTPTS,volume=${volume / 100}[main_a]`,
                             `[1:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration=${Math.max(0, outputDuration)},asetpts=PTS-STARTPTS,volume='${duckExpr}':eval=frame[bg_a]`,
                             `[main_a][bg_a]amix=inputs=2:duration=first:dropout_transition=2[outa]`
                         );
                     } else {
-                        finalFilters.push(`[0:a]volume=${volume / 100}[outa]`);
+                        finalFilters.push(`[0:a]asetpts=PTS-STARTPTS,volume=${volume / 100}[outa]`);
                     }
 
                     const finalFilterString = finalFilters.join(';');
                     const finalInputs: string[] = ['-i', concatSource];
                     if (audioFile) finalInputs.push('-stream_loop', '-1', '-i', 'input.mp3');
-                    if (needsOverlayImage) finalInputs.push('-i', 'overlay_img');
+                    if (needsOverlayImage) finalInputs.push('-loop', '1', '-framerate', String(targetFps), '-i', 'overlay.png');
 
                     setMessage('Executing FFmpeg (final pass)...');
                     await execWithStage('Final pass (filters)', [
@@ -578,7 +606,7 @@ export default function VideoEditor() {
                     if (overlayMode === 'image') {
                         if (overlayImageFile) {
                             setMessage('Preparing Image Overlay (Standalone)...');
-                            await ffmpeg.writeFile('overlay_img', await fetchFile(overlayImageFile));
+                            await ffmpeg.writeFile('overlay.png', await fetchFile(overlayImageFile));
 
                             // Determine input index for image
                             // Inputs: input.mp4 (0). 
@@ -588,8 +616,10 @@ export default function VideoEditor() {
 
                             // We need to use vMain as base. vMain is a stream name (e.g. [v_trimmed] or [0:v])
                             // We need to scale image first.
-                            filterComplex.push(`[${imageInputIndex}:v]scale=${w}:${h}[img_scaled]`);
-                            filterComplex.push(`${vMain}[img_scaled]overlay=x=${x}:y=${y}[outv]`);
+                            filterComplex.push(
+                                `[${imageInputIndex}:v]scale=${w}:${h},setsar=1,setpts=PTS-STARTPTS[img_scaled]`
+                            );
+                            filterComplex.push(`${vMain}[img_scaled]overlay=x=${x}:y=${y}:shortest=1[outv]`);
                             mapVideo = '[outv]';
                         } else {
                             // Image mode but no image -> No effect
@@ -635,7 +665,7 @@ export default function VideoEditor() {
                 const inputs = ['-i', 'input.mp4'];
                 if (audioFile) inputs.push('-stream_loop', '-1', '-i', 'input.mp3');
                 if (removeWatermark && overlayMode === 'image' && overlayImageFile) {
-                    inputs.push('-i', 'overlay_img');
+                    inputs.push('-loop', '1', '-framerate', '30', '-i', 'overlay.png');
                 }
 
                 setMessage('Executing FFmpeg command (Simple/Standalone)...');
@@ -877,8 +907,8 @@ export default function VideoEditor() {
                                 <label
                                     key={option.value}
                                     className={`relative flex flex-col items-center justify-center p-4 rounded-xl border-2 cursor-pointer transition-all duration-300 ${aspectRatio === option.value
-                                            ? 'border-blue-500 bg-blue-500/10 shadow-[0_0_15px_rgba(59,130,246,0.5)] scale-105'
-                                            : 'border-gray-600 bg-gray-700/50 hover:border-gray-500 hover:bg-gray-700'
+                                        ? 'border-blue-500 bg-blue-500/10 shadow-[0_0_15px_rgba(59,130,246,0.5)] scale-105'
+                                        : 'border-gray-600 bg-gray-700/50 hover:border-gray-500 hover:bg-gray-700'
                                         }`}
                                 >
                                     <input
