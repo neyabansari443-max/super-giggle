@@ -55,6 +55,8 @@ export default function VideoEditor() {
     const [overlayMode, setOverlayMode] = useState<'blur' | 'image'>('image'); // Default: Image
     const [introFile, setIntroFile] = useState<File | null>(null);
     const [outroFile, setOutroFile] = useState<File | null>(null);
+    const [enableIntro, setEnableIntro] = useState(true);
+    const [enableOutro, setEnableOutro] = useState(true);
 
     const [logs, setLogs] = useState<string[]>([]);
     const ffmpegRef = useRef<FFmpeg | null>(null);
@@ -275,30 +277,36 @@ export default function VideoEditor() {
 
                 // --- INTRO & OUTRO LOGIC ---
                 // 1. Resolve Intro File
-                let finalIntroFile = introFile;
-                if (!finalIntroFile) {
-                    try {
-                        const res = await fetch('/intro.mp4');
-                        if (res.ok) {
-                            const blob = await res.blob();
-                            finalIntroFile = new File([blob], 'intro.mp4', { type: 'video/mp4' });
+                let finalIntroFile: File | null = null;
+                if (enableIntro) {
+                    finalIntroFile = introFile;
+                    if (!finalIntroFile) {
+                        try {
+                            const res = await fetch('/intro.mp4');
+                            if (res.ok) {
+                                const blob = await res.blob();
+                                finalIntroFile = new File([blob], 'intro.mp4', { type: 'video/mp4' });
+                            }
+                        } catch (e) {
+                            console.warn('Could not fetch default intro.mp4', e);
                         }
-                    } catch (e) {
-                        console.warn('Could not fetch default intro.mp4', e);
                     }
                 }
 
                 // 2. Resolve Outro File
-                let finalOutroFile = outroFile;
-                if (!finalOutroFile) {
-                    try {
-                        const res = await fetch('/Outro.mp4');
-                        if (res.ok) {
-                            const blob = await res.blob();
-                            finalOutroFile = new File([blob], 'Outro.mp4', { type: 'video/mp4' });
+                let finalOutroFile: File | null = null;
+                if (enableOutro) {
+                    finalOutroFile = outroFile;
+                    if (!finalOutroFile) {
+                        try {
+                            const res = await fetch('/Outro.mp4');
+                            if (res.ok) {
+                                const blob = await res.blob();
+                                finalOutroFile = new File([blob], 'Outro.mp4', { type: 'video/mp4' });
+                            }
+                        } catch (e) {
+                            console.warn('Could not fetch default Outro.mp4', e);
                         }
-                    } catch (e) {
-                        console.warn('Could not fetch default Outro.mp4', e);
                     }
                 }
 
@@ -830,22 +838,54 @@ export default function VideoEditor() {
                             <h2 className="text-xl font-semibold mb-4 text-yellow-400">0. Intro & Outro <span className="text-sm text-gray-500">(Optional)</span></h2>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                                 <div>
-                                    <label className="block text-sm text-gray-400 mb-2">Intro Video (Default: intro.mp4)</label>
-                                    <input
-                                        type="file"
-                                        accept="video/*"
-                                        onChange={(e) => setIntroFile(e.target.files?.item(0) || null)}
-                                        className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-600 file:text-white hover:file:bg-yellow-700"
-                                    />
+                                    <div className="flex items-center justify-between mb-2">
+                                        <label className="block text-sm text-gray-400">Intro Video</label>
+                                        <label className="flex items-center space-x-2 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={enableIntro}
+                                                onChange={(e) => setEnableIntro(e.target.checked)}
+                                                className="w-4 h-4 text-yellow-600 rounded focus:ring-yellow-500"
+                                            />
+                                            <span className="text-xs text-yellow-400">Enable</span>
+                                        </label>
+                                    </div>
+                                    {enableIntro && (
+                                        <>
+                                            <p className="text-xs text-gray-500 mb-2">Default: intro.mp4</p>
+                                            <input
+                                                type="file"
+                                                accept="video/*"
+                                                onChange={(e) => setIntroFile(e.target.files?.item(0) || null)}
+                                                className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-600 file:text-white hover:file:bg-yellow-700"
+                                            />
+                                        </>
+                                    )}
                                 </div>
                                 <div>
-                                    <label className="block text-sm text-gray-400 mb-2">Outro Video (Default: Outro.mp4)</label>
-                                    <input
-                                        type="file"
-                                        accept="video/*"
-                                        onChange={(e) => setOutroFile(e.target.files?.item(0) || null)}
-                                        className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-600 file:text-white hover:file:bg-yellow-700"
-                                    />
+                                    <div className="flex items-center justify-between mb-2">
+                                        <label className="block text-sm text-gray-400">Outro Video</label>
+                                        <label className="flex items-center space-x-2 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={enableOutro}
+                                                onChange={(e) => setEnableOutro(e.target.checked)}
+                                                className="w-4 h-4 text-yellow-600 rounded focus:ring-yellow-500"
+                                            />
+                                            <span className="text-xs text-yellow-400">Enable</span>
+                                        </label>
+                                    </div>
+                                    {enableOutro && (
+                                        <>
+                                            <p className="text-xs text-gray-500 mb-2">Default: Outro.mp4</p>
+                                            <input
+                                                type="file"
+                                                accept="video/*"
+                                                onChange={(e) => setOutroFile(e.target.files?.item(0) || null)}
+                                                className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-600 file:text-white hover:file:bg-yellow-700"
+                                            />
+                                        </>
+                                    )}
                                 </div>
                             </div>
                         </div>
